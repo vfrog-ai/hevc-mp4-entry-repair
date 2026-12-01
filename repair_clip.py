@@ -8,7 +8,8 @@ stop, or show garbage, at the first switch.
 
 What this does to a file, without decoding or re-encoding anything:
   1. in front of every sync sample (keyframe) it writes that sample's own VPS / SPS / PPS (about 90 bytes), when the track
-     has more than one sample entry; the sample entries stay as they are;
+     has more than one sample entry; the sample entries stay as they are. A sample that starts with an access unit
+     delimiter keeps the delimiter first and gets the sets right after it;
   2. it corrects twelve bytes in the camera's hvcC header (profile, tier, level), which state "profile 12, level 0" while
      the entry's own SPS says Main, level 5.0. Chrome's Media Source path refuses the uncorrected header;
   3. it rewrites the index for the new sizes and offsets (stsz, co64).
@@ -129,8 +130,8 @@ class Clip:
                 raise ValueError("not an MP4 with one moov box (found %s)" % ", ".join(kinds))
             ft = next(t for t in top if t[0] == "ftyp"); mv = next(t for t in top if t[0] == "moov")
             f.seek(ft[1]); self.ftyp = f.read(ft[3] - ft[1]); f.seek(mv[1]); m = self.moov = f.read(mv[3] - mv[1])
-        self.moov_at = mv[1]
-        traks = [x for x in _boxes(m, 8, len(m)) if x[0] == "trak"]
+        self.moov_payload = mv[2] - mv[1]; self.span = top[-1][3]      # span: where the last top-level box ends
+        traks = [x for x in _boxes(m, self.moov_payload, len(m)) if x[0] == "trak"]
         if len(traks) != 1:
             raise ValueError("%d tracks; one video track expected" % len(traks))
         _t, _s, tp, tq = traks[0]; mdia = _child(m, "mdia", tp, tq); minf = _child(m, "minf", mdia[1], mdia[2])
@@ -168,14 +169,20 @@ class Clip:
             raise ValueError("the index lists %d samples, the chunks hold %d" % (n, si))
         self.sets = [_entry_sets(e) for e in self.entries]
 
-    def inband(self, f):
-        """Per sample: True when it is a sync sample that already starts with its own entry's parameter sets."""
+    def scan(self, f):
+        """Per sample (have, at). at: the byte offset inside a sync sample where its entry's parameter sets belong: 0, or
+        just after a leading access unit delimiter (NAL type 35), which must stay the first NAL unit. have: the sets are
+        already there. Samples that are not sync samples give (False, 0)."""
         out = []
         for i, (off, size, d) in enumerate(self.samples):
-            p = self.sets[d - 1]; have = False
-            if (i + 1) in self.sync and p and size >= len(p):
-                f.seek(off); have = f.read(len(p)) == p
-            out.append(have)
+            p = self.sets[d - 1]; have = False; at = 0
+            if (i + 1) in self.sync and size >= 6:
+                f.seek(off); h = f.read(5); ln = int.from_bytes(h[:4], "big")
+                if (h[4] >> 1) & 0x3F == 35 and 4 + ln < size:
+                    at = 4 + ln
+                if p and size >= at + len(p):
+                    f.seek(off + at); have = f.read(len(p)) == p
+            out.append((have, at))
         return out
 
     def headers(self):
@@ -220,10 +227,20 @@ def _copy(src, dst, a, b):
 def repair(src, dst):
     if os.path.exists(dst) and os.path.samefile(src, dst):
         raise ValueError("IN and OUT are the same file; the input is never modified")
-    c = Clip(src); n = len(c.samples); tmp = dst + ".tmp"
+    c = Clip(src); tmp = "%s.tmp%d" % (dst, os.getpid())
+    try:
+        return _repair(c, src, dst, tmp)
+    except BaseException:
+        if os.path.exists(tmp):                                 # never leave a partial file behind
+            os.remove(tmp)
+        raise
+
+
+def _repair(c, src, dst, tmp):
+    n = len(c.samples)
     with open(src, "rb") as f:
-        have = c.inband(f)
-        add = [c.sets[d - 1] if (i + 1) in c.sync and not have[i] else b"" for i, (_o, _z, d) in enumerate(c.samples)]
+        scan = c.scan(f)
+        add = [c.sets[d - 1] if (i + 1) in c.sync and not scan[i][0] else b"" for i, (_o, _z, d) in enumerate(c.samples)]
         if len(c.entries) < 2 or not any(add):                  # nothing to insert: a copy, and the header bytes
             shutil.copyfile(src, tmp); fixed = correct_header(tmp); os.replace(tmp, dst)
             return {"samples": n, "sample_entries": len(c.entries), "sets_added": 0, "header_corrected": fixed,
@@ -248,19 +265,22 @@ def repair(src, dst):
                 else:
                     out += m[s:q]
             return out
-        moov = _box("moov", rebuild(8, len(m)))
+        moov = _box("moov", rebuild(c.moov_payload, len(m)))
         with open(tmp, "wb") as g:
             g.write(c.ftyp); g.write(struct.pack(">I4sQ", 1, b"mdat", 16 + sum(sizes)))
-            a = b = None                                          # the run of input bytes waiting to be copied
-            for pre, (off, size, _d) in zip(add, c.samples):
-                if pre or off != b:
-                    if a is not None:
+            a = b = None                                          # the run of input bytes [a, b) waiting to be copied
+            for pre, (_have, at), (off, size, _d) in zip(add, scan, c.samples):
+                if off != b:                                      # not adjacent in the input: write the run, start a new one
+                    if a is not None and b > a:
                         _copy(f, g, a, b)
-                    if pre:
-                        g.write(pre)
-                    a = off
+                    a = b = off
+                if pre:                                           # the run up to the insert point, then the sets
+                    b = off + at
+                    if b > a:
+                        _copy(f, g, a, b)
+                    g.write(pre); a = b
                 b = off + size
-            if a is not None:
+            if a is not None and b > a:
                 _copy(f, g, a, b)
             g.write(moov)
     fixed = correct_header(tmp); os.replace(tmp, dst)
@@ -271,9 +291,9 @@ def repair(src, dst):
 def check(path):
     c = Clip(path)
     with open(path, "rb") as f:
-        have = c.inband(f)
+        scan = c.scan(f)
     wrong = sum(1 for got, want in c.headers() if want and got != want)
-    missing = sum(1 for i in range(len(c.samples)) if (i + 1) in c.sync and not have[i]) if len(c.entries) > 1 else 0
+    missing = sum(1 for i, (_o, _z, d) in enumerate(c.samples) if (i + 1) in c.sync and c.sets[d - 1] and not scan[i][0]) if len(c.entries) > 1 else 0
     switches = sum(1 for i in range(1, len(c.samples)) if c.samples[i][2] != c.samples[i - 1][2])
     return {"samples": len(c.samples), "sync_samples": len(c.sync), "sample_entries": len(c.entries), "switches": switches,
             "sync_samples_without_sets": missing, "headers_wrong": wrong, "needs_repair": bool(missing or wrong), "size": c.size}
@@ -289,19 +309,26 @@ def verify(src, dst):
         bad.append("sample entries or their parameter sets differ")
     if any(want and got != want for got, want in b.headers()):
         bad.append("an hvcC header disagrees with its SPS")
-    if len(b.entries) > 1:
-        with open(dst, "rb") as g:
-            if not all(h for i, h in enumerate(b.inband(g)) if (i + 1) in b.sync):
-                bad.append("a sync sample has no parameter sets in front of it")
+    if b.span != b.size:
+        bad.append("the output's top-level boxes end at byte %d, the file has %d" % (b.span, b.size))
+    if any(o + z > b.size for o, z, _d in b.samples):
+        bad.append("the output's index points past the end of the file")
     h1, h2 = hashlib.sha256(), hashlib.sha256()
     if not bad:
         with open(src, "rb") as f, open(dst, "rb") as g:
-            have = b.inband(g)
+            s1, s2 = a.scan(f), b.scan(g)
+            if len(b.entries) > 1 and not all(s2[i][0] for i, (_o, _z, d) in enumerate(b.samples) if (i + 1) in b.sync and b.sets[d - 1]):
+                bad.append("a sync sample has no parameter sets in front of it")
             for i, ((o1, z1, d), (o2, z2, _d)) in enumerate(zip(a.samples, b.samples)):
-                skip = len(b.sets[d - 1]) if have[i] and z2 != z1 else 0
+                if bad:
+                    break
+                skip = len(b.sets[d - 1]) if s2[i][0] and not s1[i][0] else 0     # sets the repair put in
                 if z2 - skip != z1:
                     bad.append("sample %d: %d bytes in, %d out" % (i + 1, z1, z2 - skip)); break
-                f.seek(o1); g.seek(o2 + skip); h1.update(f.read(z1)); h2.update(g.read(z1))
+                f.seek(o1); x = f.read(z1); g.seek(o2); y = g.read(z2)
+                if skip:
+                    y = y[:s2[i][1]] + y[s2[i][1] + skip:]
+                h1.update(x); h2.update(y)
         if not bad and h1.digest() != h2.digest():
             bad.append("the samples' bytes differ")
     return {"ok": not bad, "samples": len(a.samples), "problems": bad, "samples_sha256": h1.hexdigest() if not bad else None}
@@ -324,8 +351,8 @@ def main():
             res = verify(a.files[0], a.files[1])
         else:
             res = repair(a.files[0], a.files[1])
-    except (ValueError, IOError, OSError, struct.error, TypeError, IndexError) as e:
-        print(json.dumps({"error": str(e), "file": a.files[0]})); return 2
+    except Exception as e:                                       # a damaged or unsupported file, or an I/O failure
+        print(json.dumps({"error": "%s: %s" % (type(e).__name__, e), "file": a.files[0]})); return 2
     print(json.dumps(res)); return 1 if a.verify and not res["ok"] else 0
 
 

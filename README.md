@@ -21,7 +21,8 @@ ignore these bytes, but Chrome's Media Source path rejects such an entry.
 ## What it changes
 
 1. In front of every sync sample (keyframe) it writes that sample's own VPS / SPS / PPS, about 90 bytes, when the track
-   has more than one sample entry. The sample entries stay as they are.
+   has more than one sample entry. The sample entries stay as they are. A sample that starts with an access unit
+   delimiter keeps the delimiter first and gets the sets right after it.
 2. It corrects the twelve profile / tier / level bytes of an `hvcC` header from that entry's own SPS, where they differ.
 3. It rewrites the index (`stsz`, `co64`) for the new sizes and offsets.
 
@@ -41,6 +42,16 @@ python3 repair_clip.py --verify IN.mp4 OUT.mp4   # prove OUT holds IN's samples 
 
 Each call prints one JSON line. Exit code 0 means success, 1 a failed `--verify`, 2 an error (for example not an MP4).
 One call handles one file, and calls can run in parallel.
+
+IN must be a local file the tool can seek in. OUT is written under a temporary name next to its final name and renamed
+when it is complete, so a failed or interrupted run leaves no partial OUT.
+
+## Running it over many files
+
+1. Run `--check` on every file first. It changes nothing, and a file the tool cannot handle shows up as an error line
+   before anything is written.
+2. Repair each file to a new path.
+3. Run `--verify` on each pair.
 
 ## Verifying a result
 
@@ -66,7 +77,10 @@ The time goes into reading and writing the files.
 - Repaired files play, including seeking, in the built-in players of Chromium 156 and Firefox 161 on macOS.
 - They decode completely in Apple's AVFoundation, ffmpeg 6.1 and 9.0, GPAC 26.07 and Bento4 1.6, with frames and frame
   times identical to the input.
-- Files up to 1.58 GB, and files with up to 29 switches between sample entries.
+- 878 real files (143 GB, up to 1.58 GB each, up to 29 switches between sample entries): each repaired, verified and
+  checked again.
+- 29 constructed corner cases, among them three sample entries, the index in front of the video data, extra and
+  oversized boxes, damaged and truncated inputs, parallel writers and interrupted writes.
 
 ## Limits
 
